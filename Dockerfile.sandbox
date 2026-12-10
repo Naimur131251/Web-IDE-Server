@@ -1,0 +1,14 @@
+# Sandbox image: what users get inside their terminal.
+# Build on the VPS:  docker build -f Dockerfile.sandbox -t web-ide-sandbox:latest .
+FROM node:20-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-pip \
+      gcc g++ make \
+      git curl vim nano \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root user (uid 1000) matching the server's --user flag.
+RUN useradd -m -u 1000 coder || true
+WORKDIR /workspace
+CMD ["bash"]

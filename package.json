@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^5.1.0","node-pty":"^1.0.0","socket.io":"^4.8.1"},"main":"index.js","name":"web-ide-terminal-server","private":true,"scripts":{"dev":"node --watch index.js","start":"node index.js"},"type":"commonjs","version":"1.0.0"}
