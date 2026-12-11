@@ -150,21 +150,21 @@ io.use((socket, next) => {
 // are capped. This is what makes the terminal safe to open to every
 // logged-in user on a host without Docker.
 const RESTRICTED_HELP = [
-  "সীমাবদ্ধ terminal — চলবে এমন command:",
-  "  ls [folder]        file-এর তালিকা",
-  "  cd <folder>        folder বদলাও (cd .. = উপরে)",
-  "  pwd                বর্তমান folder",
-  "  cat <file>         file দেখাও",
-  "  echo <text>        লেখা ছাপাও",
-  "  mkdir <folder>     folder বানাও",
-  "  touch <file>       খালি file বানাও",
-  "  rm <file>          file মুছো",
-  "  clear              screen পরিষ্কার",
-  "  python3 <file.py>  Python চালাও",
-  "  node <file.js>     JavaScript চালাও",
-  "  g++ <file.cpp> -o <out>   তারপর ./<out>",
-  "  gcc <file.c> -o <out>     তারপর ./<out>",
-  "  help               এই তালিকা",
+  "Restricted terminal - available commands:",
+  "  ls [folder]        list files",
+  "  cd <folder>        change folder (cd .. = up)",
+  "  pwd                current folder",
+  "  cat <file>         show file",
+  "  echo <text>        print text",
+  "  mkdir <folder>     create folder",
+  "  touch <file>       create empty file",
+  "  rm <file>          delete file",
+  "  clear              clear screen",
+  "  python3 <file.py>  run Python",
+  "  node <file.js>     run JavaScript",
+  "  g++ <file.cpp> -o <out>   then ./<out>",
+  "  gcc <file.c> -o <out>     then ./<out>",
+  "  help               this list",
 ].join("\r\n");
 
 function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
@@ -179,7 +179,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
     return r ? "~/workspace/" + r.split(path.sep).join("/") : "~/workspace";
   };
   const prompt = () => out(`\r\nuser@web-ide:${rel()}$ `);
-  out("স্বাগতম! এটা সীমাবদ্ধ terminal — `help` লিখলে command-এর তালিকা পাবে।");
+  out("Welcome to the restricted terminal. Type `help` for commands.");
   prompt();
 
   const resolveIn = (arg) => {
@@ -202,7 +202,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
     });
     let bytes = 0;
     const timer = setTimeout(() => {
-      out("\r\n[সময় শেষ — program থামানো হলো]\r\n");
+      out("\r\n[time limit - program stopped]\r\n");
       try {
         child.kill("SIGKILL");
       } catch {}
@@ -221,7 +221,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
     child.stderr.on("data", onData);
     child.on("error", (e) => {
       clearTimeout(timer);
-      out(`\r\nচালানো যায়নি: ${e.message}\r\n`);
+      out(`\r\ncould not run: ${e.message}\r\n`);
       child = null;
       prompt();
     });
@@ -239,9 +239,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
     const text = raw.trim();
     if (!text) return prompt();
     if (/[;|&><$`\\]/.test(text)) {
-      out(
-        "\r\nএই চিহ্নগুলো সীমাবদ্ধ terminal-এ চলবে না (; | & > < $ ` \\).\r\n",
-      );
+      out("\r\nthese symbols are not allowed here (; | & > < $ ` \\).\r\n");
       return prompt();
     }
     const parts = text.split(/\s+/);
@@ -266,14 +264,14 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "ls": {
           const dir = args[0] ? resolveIn(args[0]) : cwd;
           if (!dir || !fs.existsSync(dir)) {
-            out("\r\nfolder পাওয়া যায়নি\r\n");
+            out("\r\nfolder not found\r\n");
             return prompt();
           }
           const names = fs
             .readdirSync(dir, { withFileTypes: true })
             .map((e) => (e.isDirectory() ? e.name + "/" : e.name))
             .sort();
-          out("\r\n" + (names.join("  ") || "(খালি)") + "\r\n");
+          out("\r\n" + (names.join("  ") || "(empty)") + "\r\n");
           return prompt();
         }
         case "cd": {
@@ -283,7 +281,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
           }
           const dir = resolveIn(args[0]);
           if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-            out("\r\nfolder পাওয়া যায়নি\r\n");
+            out("\r\nfolder not found\r\n");
             return prompt();
           }
           cwd = dir;
@@ -292,7 +290,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "cat": {
           const f = args[0] && resolveIn(args[0]);
           if (!f || !fs.existsSync(f) || !fs.statSync(f).isFile()) {
-            out("\r\nfile পাওয়া যায়নি\r\n");
+            out("\r\nfile not found\r\n");
             return prompt();
           }
           const content = fs.readFileSync(f, "utf8").slice(0, 65_536);
@@ -302,7 +300,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "mkdir": {
           const d = args[0] && resolveIn(args[0]);
           if (!d) {
-            out("\r\nনিজের workspace-এর বাইরে যাওয়া যাবে না\r\n");
+            out("\r\ncannot leave your workspace\r\n");
             return prompt();
           }
           fs.mkdirSync(d, { recursive: true });
@@ -311,7 +309,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "touch": {
           const f = args[0] && resolveIn(args[0]);
           if (!f) {
-            out("\r\nনিজের workspace-এর বাইরে যাওয়া যাবে না\r\n");
+            out("\r\ncannot leave your workspace\r\n");
             return prompt();
           }
           fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -322,7 +320,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
           const f = args.find((a) => !a.startsWith("-"));
           const target = f && resolveIn(f);
           if (!target || target === workspaceDir || !fs.existsSync(target)) {
-            out("\r\nfile পাওয়া যায়নি\r\n");
+            out("\r\nfile not found\r\n");
             return prompt();
           }
           fs.rmSync(target, { recursive: false, force: true });
@@ -332,7 +330,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "python": {
           const f = args[0] && resolveIn(args[0]);
           if (!f || !f.endsWith(".py") || !fs.existsSync(f)) {
-            out("\r\nব্যবহার: python3 <file.py>\r\n");
+            out("\r\nusage: python3 <file.py>\r\n");
             return prompt();
           }
           return runChild("python3", ["-I", f, ...args.slice(1)]);
@@ -340,7 +338,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
         case "node": {
           const f = args[0] && resolveIn(args[0]);
           if (!f || !/\.(js|mjs)$/.test(f) || !fs.existsSync(f)) {
-            out("\r\nব্যবহার: node <file.js>\r\n");
+            out("\r\nusage: node <file.js>\r\n");
             return prompt();
           }
           return runChild("node", [f, ...args.slice(1)]);
@@ -352,7 +350,7 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
           const outName = oi >= 0 ? args[oi + 1] : "a.out";
           const outFile = outName && resolveIn(outName);
           if (!src || !fs.existsSync(src) || !outFile) {
-            out(`\r\nব্যবহার: ${cmd} <file> -o <out>\r\n`);
+            out(`\r\nusage: ${cmd} <file> -o <out>\r\n`);
             return prompt();
           }
           return runChild(cmd, [src, "-o", outFile]);
@@ -361,17 +359,17 @@ function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
           if (cmd.startsWith("./")) {
             const bin = resolveIn(cmd.slice(2));
             if (bin && fs.existsSync(bin)) return runChild(bin, args);
-            out("\r\nprogram পাওয়া যায়নি — আগে compile করো\r\n");
+            out("\r\nprogram not found - compile it first\r\n");
             return prompt();
           }
           out(
-            `\r\n'${cmd}' এই terminal-এ চলবে না। 'help' লিখে তালিকা দেখো।\r\n`,
+            `\r\n'${cmd}' is not available here. Type 'help' for the list.\r\n`,
           );
           return prompt();
         }
       }
     } catch (e) {
-      out(`\r\nভুল হয়েছে: ${e.message}\r\n`);
+      out(`\r\nerror: ${e.message}\r\n`);
       return prompt();
     }
   };
