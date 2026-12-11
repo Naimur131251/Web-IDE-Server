@@ -20,15 +20,36 @@ const PORT = process.env.PORT || 4000;
 const TERMINAL_SECRET = process.env.TERMINAL_SECRET || "";
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || "*";
 const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || "web-ide-sandbox:latest";
-// Local development only: run the host shell instead of Docker.
-// NEVER enable this on a public server — anyone with a ticket
-// would get a shell on the host itself.
+// Run the host shell instead of Docker. On a public server this is
+// only safe when TERMINAL_OWNER_EMAIL is set: then ONLY that one
+// account's ticket is accepted, so the host shell is never exposed
+// to other users. Without the owner email, local shell stays a
+// local-development-only mode and production refuses to start.
 const ALLOW_LOCAL_SHELL = process.env.ALLOW_LOCAL_SHELL === "1";
+const TERMINAL_OWNER_EMAIL = (process.env.TERMINAL_OWNER_EMAIL || "")
+  .trim()
+  .toLowerCase();
 
 const SESSION_LIMIT_MS = 10 * 60 * 1000;
 const IDLE_LIMIT_MS = 5 * 60 * 1000;
 const MAX_FILES = 200;
 const MAX_TOTAL_BYTES = 1_000_000;
+
+if (
+  ALLOW_LOCAL_SHELL &&
+  process.env.NODE_ENV === "production" &&
+  !TERMINAL_OWNER_EMAIL
+) {
+  console.error(
+    "ALLOW_LOCAL_SHELL in production requires TERMINAL_OWNER_EMAIL (owner-only terminal). Refusing to start.",
+  );
+  process.exit(1);
+}
+if (CLIENT_ORIGIN === "*" && !ALLOW_LOCAL_SHELL) {
+  console.warn(
+    "WARNING: CLIENT_ORIGIN is * — set it to your deployed client origin (e.g. https://your-ide.vercel.app) in production.",
+  );
+}
 
 if (!TERMINAL_SECRET) {
   console.error(
@@ -85,6 +106,18 @@ function writeWorkspace(files) {
   return dir;
 }
 
+// Environment for the shell: never leak server secrets into it,
+// even for the owner (a stray `env` command should show nothing).
+function shellEnv() {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/SECRET|TOKEN|PASSWORD|_KEY$|API_KEY/i.test(key)) continue;
+    env[key] = value;
+  }
+  env.TERM = "xterm-256color";
+  return env;
+}
+
 io.use((socket, next) => {
   const user = verifyTicket(socket.handshake.auth?.ticket);
   if (!user) {
@@ -92,6 +125,17 @@ io.use((socket, next) => {
       "Terminal connection rejected: bad or expired ticket (check TERMINAL_SECRET matches the client).",
     );
     return next(new Error("UNAUTHORIZED"));
+  }
+  // Host shell = owner only. Docker sandbox mode stays open to
+  // every logged-in user, exactly as before.
+  if (ALLOW_LOCAL_SHELL && TERMINAL_OWNER_EMAIL) {
+    const email = String(user.email || "")
+      .trim()
+      .toLowerCase();
+    if (email !== TERMINAL_OWNER_EMAIL) {
+      console.log("Terminal connection rejected: local shell is owner-only.");
+      return next(new Error("OWNER_ONLY"));
+    }
   }
   console.log("Terminal client connected:", user.sub);
   socket.data.userId = user.sub;
@@ -143,7 +187,7 @@ io.on("connection", (socket) => {
         cols: termCols,
         rows: termRows,
         cwd: workspaceDir,
-        env: { ...process.env, TERM: "xterm-256color" },
+        env: shellEnv(),
       });
     } else {
       shell = pty.spawn(
@@ -228,6 +272,6 @@ io.on("connection", (socket) => {
 
 server.listen(PORT, () => {
   console.log(
-    `Terminal server on :${PORT} (${ALLOW_LOCAL_SHELL ? "LOCAL SHELL - dev only" : `Docker sandbox ${SANDBOX_IMAGE}`})`,
+    `Terminal server on :${PORT} (${ALLOW_LOCAL_SHELL ? (TERMINAL_OWNER_EMAIL ? "LOCAL SHELL - owner only" : "LOCAL SHELL - dev only") : `Docker sandbox ${SANDBOX_IMAGE}`})`,
   );
 });
