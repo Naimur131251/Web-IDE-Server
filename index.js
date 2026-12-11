@@ -15,6 +15,7 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const pty = require("node-pty");
+const { spawn } = require("child_process");
 
 const PORT = process.env.PORT || 4000;
 const TERMINAL_SECRET = process.env.TERMINAL_SECRET || "";
@@ -126,24 +127,317 @@ io.use((socket, next) => {
     );
     return next(new Error("UNAUTHORIZED"));
   }
-  // Host shell = owner only. Docker sandbox mode stays open to
-  // every logged-in user, exactly as before.
-  if (ALLOW_LOCAL_SHELL && TERMINAL_OWNER_EMAIL) {
-    const email = String(user.email || "")
-      .trim()
-      .toLowerCase();
-    if (email !== TERMINAL_OWNER_EMAIL) {
-      console.log("Terminal connection rejected: local shell is owner-only.");
-      return next(new Error("OWNER_ONLY"));
-    }
-  }
-  console.log("Terminal client connected:", user.sub);
+  // Host shell = owner only. Other logged-in users get the
+  // restricted terminal (whitelisted commands, own workspace only).
+  // Docker sandbox mode stays open to every logged-in user.
+  const email = String(user.email || "")
+    .trim()
+    .toLowerCase();
+  socket.data.isOwner =
+    Boolean(TERMINAL_OWNER_EMAIL) && email === TERMINAL_OWNER_EMAIL;
+  console.log(
+    "Terminal client connected:",
+    user.sub,
+    socket.data.isOwner ? "(owner)" : "(restricted)",
+  );
   socket.data.userId = user.sub;
   next();
 });
 
+// ---------- Restricted terminal (non-owner users, host-shell mode) ----------
+// No real shell: each line is parsed here, only whitelisted commands
+// run, paths are confined to the session workspace, output and time
+// are capped. This is what makes the terminal safe to open to every
+// logged-in user on a host without Docker.
+const RESTRICTED_HELP = [
+  "সীমাবদ্ধ terminal — চলবে এমন command:",
+  "  ls [folder]        file-এর তালিকা",
+  "  cd <folder>        folder বদলাও (cd .. = উপরে)",
+  "  pwd                বর্তমান folder",
+  "  cat <file>         file দেখাও",
+  "  echo <text>        লেখা ছাপাও",
+  "  mkdir <folder>     folder বানাও",
+  "  touch <file>       খালি file বানাও",
+  "  rm <file>          file মুছো",
+  "  clear              screen পরিষ্কার",
+  "  python3 <file.py>  Python চালাও",
+  "  node <file.js>     JavaScript চালাও",
+  "  g++ <file.cpp> -o <out>   তারপর ./<out>",
+  "  gcc <file.c> -o <out>     তারপর ./<out>",
+  "  help               এই তালিকা",
+].join("\r\n");
+
+function startRestricted(socket, workspaceDir, armIdleTimer, onDone) {
+  let cwd = workspaceDir;
+  let line = "";
+  let child = null;
+  let history = [];
+  let histIdx = -1;
+  const out = (t) => socket.emit("terminal:output", t);
+  const rel = () => {
+    const r = path.relative(workspaceDir, cwd);
+    return r ? "~/workspace/" + r.split(path.sep).join("/") : "~/workspace";
+  };
+  const prompt = () => out(`\r\nuser@web-ide:${rel()}$ `);
+  out("স্বাগতম! এটা সীমাবদ্ধ terminal — `help` লিখলে command-এর তালিকা পাবে।");
+  prompt();
+
+  const resolveIn = (arg) => {
+    if (!arg || path.isAbsolute(arg)) return null;
+    const target = path.resolve(cwd, arg);
+    if (target !== workspaceDir && !target.startsWith(workspaceDir + path.sep))
+      return null;
+    return target;
+  };
+
+  const runChild = (cmd, args) => {
+    child = spawn(cmd, args, {
+      cwd,
+      env: {
+        PATH: process.env.PATH,
+        HOME: workspaceDir,
+        TERM: "xterm-256color",
+        LANG: "C.UTF-8",
+      },
+    });
+    let bytes = 0;
+    const timer = setTimeout(() => {
+      out("\r\n[সময় শেষ — program থামানো হলো]\r\n");
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }, 15_000);
+    const onData = (d) => {
+      bytes += d.length;
+      if (bytes > 65_536) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        return;
+      }
+      out(d.toString().replace(/\n/g, "\r\n"));
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      out(`\r\nচালানো যায়নি: ${e.message}\r\n`);
+      child = null;
+      prompt();
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (child) {
+        child = null;
+        if (code) out(`\r\n[exit code ${code}]`);
+        prompt();
+      }
+    });
+  };
+
+  const exec = (raw) => {
+    const text = raw.trim();
+    if (!text) return prompt();
+    if (/[;|&><$`\\]/.test(text)) {
+      out(
+        "\r\nএই চিহ্নগুলো সীমাবদ্ধ terminal-এ চলবে না (; | & > < $ ` \\).\r\n",
+      );
+      return prompt();
+    }
+    const parts = text.split(/\s+/);
+    const [cmd, ...args] = parts;
+    try {
+      switch (cmd) {
+        case "help":
+          out("\r\n" + RESTRICTED_HELP + "\r\n");
+          return prompt();
+        case "clear":
+          out("\x1b[2J\x1b[H");
+          return prompt();
+        case "pwd":
+          out("\r\n" + rel() + "\r\n");
+          return prompt();
+        case "whoami":
+          out("\r\nuser\r\n");
+          return prompt();
+        case "echo":
+          out("\r\n" + args.join(" ") + "\r\n");
+          return prompt();
+        case "ls": {
+          const dir = args[0] ? resolveIn(args[0]) : cwd;
+          if (!dir || !fs.existsSync(dir)) {
+            out("\r\nfolder পাওয়া যায়নি\r\n");
+            return prompt();
+          }
+          const names = fs
+            .readdirSync(dir, { withFileTypes: true })
+            .map((e) => (e.isDirectory() ? e.name + "/" : e.name))
+            .sort();
+          out("\r\n" + (names.join("  ") || "(খালি)") + "\r\n");
+          return prompt();
+        }
+        case "cd": {
+          if (!args[0] || args[0] === "~") {
+            cwd = workspaceDir;
+            return prompt();
+          }
+          const dir = resolveIn(args[0]);
+          if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+            out("\r\nfolder পাওয়া যায়নি\r\n");
+            return prompt();
+          }
+          cwd = dir;
+          return prompt();
+        }
+        case "cat": {
+          const f = args[0] && resolveIn(args[0]);
+          if (!f || !fs.existsSync(f) || !fs.statSync(f).isFile()) {
+            out("\r\nfile পাওয়া যায়নি\r\n");
+            return prompt();
+          }
+          const content = fs.readFileSync(f, "utf8").slice(0, 65_536);
+          out("\r\n" + content.replace(/\n/g, "\r\n") + "\r\n");
+          return prompt();
+        }
+        case "mkdir": {
+          const d = args[0] && resolveIn(args[0]);
+          if (!d) {
+            out("\r\nনিজের workspace-এর বাইরে যাওয়া যাবে না\r\n");
+            return prompt();
+          }
+          fs.mkdirSync(d, { recursive: true });
+          return prompt();
+        }
+        case "touch": {
+          const f = args[0] && resolveIn(args[0]);
+          if (!f) {
+            out("\r\nনিজের workspace-এর বাইরে যাওয়া যাবে না\r\n");
+            return prompt();
+          }
+          fs.mkdirSync(path.dirname(f), { recursive: true });
+          if (!fs.existsSync(f)) fs.writeFileSync(f, "");
+          return prompt();
+        }
+        case "rm": {
+          const f = args.find((a) => !a.startsWith("-"));
+          const target = f && resolveIn(f);
+          if (!target || target === workspaceDir || !fs.existsSync(target)) {
+            out("\r\nfile পাওয়া যায়নি\r\n");
+            return prompt();
+          }
+          fs.rmSync(target, { recursive: false, force: true });
+          return prompt();
+        }
+        case "python3":
+        case "python": {
+          const f = args[0] && resolveIn(args[0]);
+          if (!f || !f.endsWith(".py") || !fs.existsSync(f)) {
+            out("\r\nব্যবহার: python3 <file.py>\r\n");
+            return prompt();
+          }
+          return runChild("python3", ["-I", f, ...args.slice(1)]);
+        }
+        case "node": {
+          const f = args[0] && resolveIn(args[0]);
+          if (!f || !/\.(js|mjs)$/.test(f) || !fs.existsSync(f)) {
+            out("\r\nব্যবহার: node <file.js>\r\n");
+            return prompt();
+          }
+          return runChild("node", [f, ...args.slice(1)]);
+        }
+        case "g++":
+        case "gcc": {
+          const src = args[0] && resolveIn(args[0]);
+          const oi = args.indexOf("-o");
+          const outName = oi >= 0 ? args[oi + 1] : "a.out";
+          const outFile = outName && resolveIn(outName);
+          if (!src || !fs.existsSync(src) || !outFile) {
+            out(`\r\nব্যবহার: ${cmd} <file> -o <out>\r\n`);
+            return prompt();
+          }
+          return runChild(cmd, [src, "-o", outFile]);
+        }
+        default: {
+          if (cmd.startsWith("./")) {
+            const bin = resolveIn(cmd.slice(2));
+            if (bin && fs.existsSync(bin)) return runChild(bin, args);
+            out("\r\nprogram পাওয়া যায়নি — আগে compile করো\r\n");
+            return prompt();
+          }
+          out(
+            `\r\n'${cmd}' এই terminal-এ চলবে না। 'help' লিখে তালিকা দেখো।\r\n`,
+          );
+          return prompt();
+        }
+      }
+    } catch (e) {
+      out(`\r\nভুল হয়েছে: ${e.message}\r\n`);
+      return prompt();
+    }
+  };
+
+  const feed = (data) => {
+    armIdleTimer();
+    for (const ch of data) {
+      if (child) {
+        if (ch === "\x03") {
+          try {
+            child.kill("SIGINT");
+          } catch {}
+          out("^C");
+        } else child.stdin.write(ch === "\r" ? "\n" : ch);
+        continue;
+      }
+      if (ch === "\r" || ch === "\n") {
+        const raw = line;
+        line = "";
+        histIdx = -1;
+        if (raw.trim()) history.push(raw);
+        exec(raw);
+      } else if (ch === "\x7f" || ch === "\b") {
+        if (line.length) {
+          line = line.slice(0, -1);
+          out("\b \b");
+        }
+      } else if (ch === "\x03") {
+        line = "";
+        out("^C");
+        prompt();
+      } else if (ch >= " ") {
+        line += ch;
+        out(ch);
+      }
+    }
+    // Arrow-up/down history arrives as escape sequences in one chunk.
+    if (!child && (data === "\x1b[A" || data === "\x1b[B")) {
+      if (data === "\x1b[A" && history.length) {
+        histIdx =
+          histIdx === -1 ? history.length - 1 : Math.max(0, histIdx - 1);
+      } else if (data === "\x1b[B" && histIdx !== -1) {
+        histIdx = histIdx + 1 >= history.length ? -1 : histIdx + 1;
+      } else return;
+      out("\r\x1b[K" + `user@web-ide:${rel()}$ `);
+      line = histIdx === -1 ? "" : history[histIdx];
+      out(line);
+    }
+  };
+
+  return {
+    feed,
+    kill() {
+      if (child) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        child = null;
+      }
+    },
+  };
+}
+
 io.on("connection", (socket) => {
   let shell = null;
+  let restricted = null;
   let workspaceDir = null;
   let idleTimer = null;
   let sessionTimer = null;
@@ -156,6 +450,10 @@ io.on("connection", (socket) => {
         shell.kill();
       } catch {}
       shell = null;
+    }
+    if (restricted) {
+      restricted.kill();
+      restricted = null;
     }
     if (workspaceDir) {
       fs.rm(workspaceDir, { recursive: true, force: true }, () => {});
@@ -172,11 +470,25 @@ io.on("connection", (socket) => {
   };
 
   socket.on("terminal:start", ({ files, cols, rows } = {}) => {
-    if (shell) return;
+    if (shell || restricted) return;
     workspaceDir = writeWorkspace(Array.isArray(files) ? files : []);
 
     const termCols = Math.min(Math.max(cols || 80, 20), 300);
     const termRows = Math.min(Math.max(rows || 24, 5), 100);
+
+    if (ALLOW_LOCAL_SHELL && !socket.data.isOwner) {
+      sessionTimer = setTimeout(() => {
+        socket.emit(
+          "terminal:output",
+          "\r\n[terminal closed: session limit]\r\n",
+        );
+        socket.disconnect(true);
+      }, SESSION_LIMIT_MS);
+      armIdleTimer();
+      socket.emit("terminal:ready");
+      restricted = startRestricted(socket, workspaceDir, armIdleTimer);
+      return;
+    }
 
     if (ALLOW_LOCAL_SHELL) {
       const localShell =
@@ -252,7 +564,12 @@ io.on("connection", (socket) => {
   });
 
   socket.on("terminal:input", (data) => {
-    if (shell && typeof data === "string") {
+    if (typeof data !== "string") return;
+    if (restricted) {
+      restricted.feed(data);
+      return;
+    }
+    if (shell) {
       shell.write(data);
       armIdleTimer();
     }
@@ -272,6 +589,6 @@ io.on("connection", (socket) => {
 
 server.listen(PORT, () => {
   console.log(
-    `Terminal server on :${PORT} (${ALLOW_LOCAL_SHELL ? (TERMINAL_OWNER_EMAIL ? "LOCAL SHELL - owner only" : "LOCAL SHELL - dev only") : `Docker sandbox ${SANDBOX_IMAGE}`})`,
+    `Terminal server on :${PORT} (${ALLOW_LOCAL_SHELL ? (TERMINAL_OWNER_EMAIL ? "LOCAL SHELL - owner full, others restricted" : "LOCAL SHELL - dev only") : `Docker sandbox ${SANDBOX_IMAGE}`})`,
   );
 });
